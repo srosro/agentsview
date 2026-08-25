@@ -1047,8 +1047,13 @@ func TestCurrentDataVersionDevinMessageNodeTokenUsage(t *testing.T) {
 }
 
 func TestCurrentDataVersionPositAssistantProviderIdentity(t *testing.T) {
-	assert.Equal(t, 95, CurrentDataVersion(),
-		"Posit Assistant provider identity requires re-parsing usage rows")
+	assert.GreaterOrEqual(t, CurrentDataVersion(), 95,
+		"version 95 is the data-version boundary for Posit Assistant provider identity")
+}
+
+func TestCurrentDataVersionClaudeRepoLocalWorktrees(t *testing.T) {
+	assert.Equal(t, 96, CurrentDataVersion(),
+		"Claude repository-local worktrees require a sequential backfill")
 }
 
 func TestInsertMessages_PreservesToolResultEvents(t *testing.T) {
