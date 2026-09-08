@@ -477,6 +477,83 @@ func TestUsageRollupConnectedSnapshotChangeRebuildsOnlyChangedSession(t *testing
 		"the changed sibling must immediately replace the snapshot winner")
 }
 
+func TestUsageRollupInstallReadScopesToSnapshotBatch(t *testing.T) {
+	database := testDB(t)
+	for index, id := range []string{"session-a", "session-b"} {
+		started := []string{"2026-08-10T08:00:00Z", "2026-08-10T08:01:00Z"}[index]
+		insertSession(t, database, id, "project-a", func(session *Session) {
+			session.StartedAt = &started
+		})
+		require.NoError(t, database.InsertMessages([]Message{{
+			SessionID: id, Ordinal: 0, Role: "assistant",
+			Timestamp: "2026-08-10T09:00:00Z", Model: "model-a",
+			TokenUsage: json.RawMessage(`{"input_tokens":2}`),
+		}}))
+	}
+	snapshot, fills, cache := prepareUsageRollupTest(t, database)
+	require.Len(t, snapshot.Sessions, 2)
+	_, _, err := cache.rollup.Ensure(t.Context(), snapshot, fills,
+		export.NewPricingResolver(snapshot.PricingRows))
+	require.NoError(t, err)
+
+	// A backfill pass verifies one batch at a time by slicing the snapshot.
+	batch := snapshot
+	batch.Sessions = snapshot.Sessions[:1]
+	batch.Versions = snapshot.Versions[:1]
+	require.Equal(t, batch.Sessions[0].ID, batch.Versions[0].SessionID)
+	conn, err := cache.db.Conn(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	pricingHash, err := usagePricingIdentity(batch.PricingRows)
+	require.NoError(t, err)
+
+	installs, stale, err := readUsageRollupInstalls(
+		t.Context(), conn,
+		usageTimezoneIdentityFor(batch.location, batch.Intervals),
+		batch, fills, pricingHash)
+	require.NoError(t, err)
+	assert.Empty(t, stale, "the batch was installed by the preceding Ensure")
+	assert.Contains(t, installs, batch.Sessions[0].ID)
+	assert.NotContains(t, installs, snapshot.Sessions[1].ID,
+		"verifying a batch must not read installs outside it")
+}
+
+func TestUsageRollupInstallScopeBindsUntilTheParameterLimit(t *testing.T) {
+	snapshotOf := func(sessions int) usageQuerySnapshot {
+		snapshot := usageQuerySnapshot{}
+		for index := range sessions {
+			id := fmt.Sprintf("session-%d", index)
+			snapshot.Sessions = append(
+				snapshot.Sessions, usageQuerySession{ID: id})
+			snapshot.Versions = append(
+				snapshot.Versions, usageSourceVersion{SessionID: id})
+		}
+		return snapshot
+	}
+	for _, testCase := range []struct {
+		name     string
+		sessions int
+		want     int
+	}{
+		{name: "empty snapshot binds the cursor row", want: 1},
+		{name: "backfill batch", sessions: usageCacheBackfillBatchSize,
+			want: usageCacheBackfillBatchSize + 1},
+		{name: "largest bindable snapshot",
+			sessions: (usageRollupInstallScopeLimit - 1) / 2,
+			want:     (usageRollupInstallScopeLimit-1)/2 + 1},
+		{name: "archive-scale snapshot reads unscoped",
+			sessions: usageRollupInstallScopeLimit, want: 0},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			scope := usageRollupInstallScope(snapshotOf(testCase.sessions))
+			assert.Len(t, scope, testCase.want)
+			if testCase.want > 0 {
+				assert.Equal(t, usageRollupCursorSessionID, scope[0])
+			}
+		})
+	}
+}
+
 func prepareUsageRollupTest(
 	t *testing.T, database *DB,
 ) (usageQuerySnapshot, map[string]usageFillResult, *usageCache) {

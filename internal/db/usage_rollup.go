@@ -351,17 +351,55 @@ func (c *usageRollupCoordinator) ensureNow(
 	return installs, metrics, nil
 }
 
+// usageRollupInstallScopeLimit caps how many session IDs are bound into the
+// install read. A backfill pass verifies one 256-session batch at a time, so
+// scoping the read to the batch keeps the pass linear in archive size instead
+// of re-reading every installed row per batch. Whole-archive snapshots exceed
+// the cap and read unscoped, which returns a superset of the same rows.
+const usageRollupInstallScopeLimit = 900
+
+// usageRollupInstallScope lists the session IDs a snapshot can consult, or nil
+// when the snapshot is too large to bind as query parameters.
+func usageRollupInstallScope(snapshot usageQuerySnapshot) []any {
+	if len(snapshot.Versions)+len(snapshot.Sessions)+1 >
+		usageRollupInstallScopeLimit {
+		return nil
+	}
+	scope := []any{usageRollupCursorSessionID}
+	seen := map[string]bool{usageRollupCursorSessionID: true}
+	for _, version := range snapshot.Versions {
+		if !seen[version.SessionID] {
+			seen[version.SessionID] = true
+			scope = append(scope, version.SessionID)
+		}
+	}
+	for _, session := range snapshot.Sessions {
+		if !seen[session.ID] {
+			seen[session.ID] = true
+			scope = append(scope, session.ID)
+		}
+	}
+	return scope
+}
+
 func readUsageRollupInstalls(
 	ctx context.Context, conn *sql.Conn, identity usageTimezoneIdentity,
 	snapshot usageQuerySnapshot, fills map[string]usageFillResult,
 	pricingHash string,
 ) (map[string]usageRollupInstall, map[string]bool, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT i.id, i.session_id,
+	query := `SELECT i.id, i.session_id,
 		i.fact_install_revision, i.install_revision, i.cached_at,
 		i.source_sync_marker, i.source_transcript_rev, i.usage_event_fingerprint,
 		i.baked_agent, i.baked_started_at, i.pricing_hash
 		FROM usage_rollup_timezones tz JOIN usage_rollup_installs i
-		  ON i.timezone_id = tz.id WHERE tz.timezone_key = ?`, identity.Key)
+		  ON i.timezone_id = tz.id WHERE tz.timezone_key = ?`
+	args := []any{identity.Key}
+	if scope := usageRollupInstallScope(snapshot); scope != nil {
+		query += ` AND i.session_id IN (?` +
+			strings.Repeat(`,?`, len(scope)-1) + `)`
+		args = append(args, scope...)
+	}
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
 	}
