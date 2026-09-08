@@ -351,37 +351,6 @@ func (c *usageRollupCoordinator) ensureNow(
 	return installs, metrics, nil
 }
 
-// usageRollupInstallScopeLimit caps how many session IDs are bound into the
-// install read. A backfill pass verifies one 256-session batch at a time, so
-// scoping the read to the batch keeps the pass linear in archive size instead
-// of re-reading every installed row per batch. Whole-archive snapshots exceed
-// the cap and read unscoped, which returns a superset of the same rows.
-const usageRollupInstallScopeLimit = 900
-
-// usageRollupInstallScope lists the session IDs a snapshot can consult, or nil
-// when the snapshot is too large to bind as query parameters.
-func usageRollupInstallScope(snapshot usageQuerySnapshot) []any {
-	if len(snapshot.Versions)+len(snapshot.Sessions)+1 >
-		usageRollupInstallScopeLimit {
-		return nil
-	}
-	scope := []any{usageRollupCursorSessionID}
-	seen := map[string]bool{usageRollupCursorSessionID: true}
-	for _, version := range snapshot.Versions {
-		if !seen[version.SessionID] {
-			seen[version.SessionID] = true
-			scope = append(scope, version.SessionID)
-		}
-	}
-	for _, session := range snapshot.Sessions {
-		if !seen[session.ID] {
-			seen[session.ID] = true
-			scope = append(scope, session.ID)
-		}
-	}
-	return scope
-}
-
 func readUsageRollupInstalls(
 	ctx context.Context, conn *sql.Conn, identity usageTimezoneIdentity,
 	snapshot usageQuerySnapshot, fills map[string]usageFillResult,
@@ -394,10 +363,21 @@ func readUsageRollupInstalls(
 		FROM usage_rollup_timezones tz JOIN usage_rollup_installs i
 		  ON i.timezone_id = tz.id WHERE tz.timezone_key = ?`
 	args := []any{identity.Key}
-	if scope := usageRollupInstallScope(snapshot); scope != nil {
-		query += ` AND i.session_id IN (?` +
-			strings.Repeat(`,?`, len(scope)-1) + `)`
-		args = append(args, scope...)
+	// Scope the read to the sessions this snapshot can consult, so a batched
+	// backfill pass stays linear in archive size instead of re-reading every
+	// installed row per batch. Sessions and Versions carry the same IDs in the
+	// same order from capture through ordering and batch slicing. Archive-scale
+	// snapshots exceed the bind limit and read unscoped, which returns a
+	// superset of the same rows.
+	scope := make([]string, 1, len(snapshot.Versions)+1)
+	scope[0] = usageRollupCursorSessionID
+	for _, version := range snapshot.Versions {
+		scope = append(scope, version.SessionID)
+	}
+	if len(scope) < maxSQLVars {
+		placeholders, scopeArgs := inPlaceholders(scope)
+		query += ` AND i.session_id IN ` + placeholders
+		args = append(args, scopeArgs...)
 	}
 	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
